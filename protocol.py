@@ -1,82 +1,72 @@
 import json
+from typing import Tuple, List, Dict, Any, Optional
 
-PROTOCOL_VERSION = "1.0"
-ENCODING = "utf-8"
-DELIMITER = b"\n"
-MAX_MESSAGE_SIZE = 8192
+MAX_MESSAGE_SIZE = 8192  # 8 KB per line limit
 
+class ProtocolError(Exception):
+    def __init__(self, code: str, message: str):
+        self.code = code
+        self.message = message
+        super().__init__(message)
 
-def encode_message(message):
-    if not isinstance(message, dict):
-        raise ValueError("INVALID_MESSAGE")
-
-    try:
-        payload = json.dumps(
-            message,
-            separators=(",", ":"),
-            ensure_ascii=False
-        ).encode(ENCODING)
-    except (TypeError, ValueError):
-        raise ValueError("INVALID_MESSAGE")
-
-    if len(payload) > MAX_MESSAGE_SIZE:
-        raise ValueError("MESSAGE_TOO_LARGE")
-
-    return payload + DELIMITER
-
-
-def extract_frames(buffer):
-    frames = []
-
-    while DELIMITER in buffer:
-        frame, buffer = buffer.split(DELIMITER, 1)
-        frames.append(frame)
-
-    if len(buffer) > MAX_MESSAGE_SIZE:
-        raise ValueError("MESSAGE_TOO_LARGE")
-
-    return frames, buffer
-
-
-def decode_frame(frame):
-    if not frame:
-        raise ValueError("EMPTY_MESSAGE")
-
-    if len(frame) > MAX_MESSAGE_SIZE:
-        raise ValueError("MESSAGE_TOO_LARGE")
-
-    try:
-        text = frame.decode(ENCODING)
-    except UnicodeDecodeError:
-        raise ValueError("INVALID_MESSAGE")
-
-    try:
-        message = json.loads(text)
-    except json.JSONDecodeError:
-        raise ValueError("MALFORMED_JSON")
-
-    if not isinstance(message, dict):
-        raise ValueError("INVALID_MESSAGE")
-
-    return message
-
-
-class MessageReceiver:
+class NDJSONFramer:
+    """Handles stream accumulation, split reads, and multi-message extraction."""
     def __init__(self):
-        self.buffer = b""
-        self.pending = []
+        self.buffer = bytearray()
 
-    def receive_one(self, sock):
-        while not self.pending:
-            data = sock.recv(4096)
+    def append_bytes(self, data: bytes):
+        self.buffer.extend(data)
 
-            if not data:
-                raise ConnectionError("Remote endpoint disconnected.")
+    def extract_messages(self) -> List[Dict[str, Any]]:
+        messages = []
+        while b'\n' in self.buffer:
+            newline_idx = self.buffer.index(b'\n')
+            if newline_idx > MAX_MESSAGE_SIZE:
+                self.buffer = self.buffer[newline_idx + 1:]
+                raise ProtocolError("MESSAGE_TOO_LARGE", "Message line exceeded maximum size of 8 KB.")
 
-            self.buffer += data
-            frames, self.buffer = extract_frames(self.buffer)
+            line_bytes = self.buffer[:newline_idx]
+            self.buffer = self.buffer[newline_idx + 1:]
 
-            for frame in frames:
-                self.pending.append(decode_frame(frame))
+            line_str = line_bytes.decode('utf-8').rstrip('\r')
+            if not line_str.strip():
+                continue
 
-        return self.pending.pop(0)
+            try:
+                msg = json.loads(line_str)
+                messages.append(msg)
+            except json.JSONDecodeError:
+                raise ProtocolError("BAD_REQUEST", "Could not parse message as valid JSON.")
+
+        if len(self.buffer) > MAX_MESSAGE_SIZE:
+            self.buffer.clear()
+            raise ProtocolError("MESSAGE_TOO_LARGE", "Unterminated message line exceeded maximum size of 8 KB.")
+
+        return messages
+
+def serialize_message(msg_obj: Dict[str, Any]) -> bytes:
+    """Serializes a dictionary to compact NDJSON bytes."""
+    compact_json = json.dumps(msg_obj, separators=(',', ':'))
+    return (compact_json + '\n').encode('utf-8')
+
+def build_ok_response(request_id: str, in_reply_to: str, payload: Dict[str, Any] = None) -> Dict[str, Any]:
+    res = {
+        "type": "OK",
+        "request_id": request_id,
+        "in_reply_to": in_reply_to
+    }
+    if payload:
+        res.update(payload)
+    return res
+
+def build_error_response(request_id: Optional[str], in_reply_to: Optional[str], code: str, message: str) -> Dict[str, Any]:
+    res = {
+        "type": "ERROR",
+        "code": code,
+        "message": message
+    }
+    if request_id:
+        res["request_id"] = request_id
+    if in_reply_to:
+        res["in_reply_to"] = in_reply_to
+    return res

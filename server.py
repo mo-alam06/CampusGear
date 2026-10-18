@@ -1,358 +1,250 @@
-import logging
 import socket
 import sys
+import os
+import re
+import logging
+from typing import Dict, Any, Tuple
 
-from equipment import EquipmentManager
-from protocol import PROTOCOL_VERSION, encode_message, extract_frames, decode_frame
-from validation import validate_request
+from protocol import NDJSONFramer, serialize_message, build_ok_response, build_error_response, ProtocolError
 
+# Pre-seeded staff credentials
+STAFF_ACCOUNTS = {
+    "mworker": "staffpassword"
+}
 
-logging.basicConfig(
-    filename="server.log",
-    level=logging.INFO,
-    format="%(asctime)s %(levelname)s %(message)s",
-    datefmt="%Y-%m-%dT%H:%M:%S",
-    encoding="utf-8"
-)
+# Pre-seeded inventory with numerical IDs (101, 102, 103, 104, 105)
+INVENTORY_DB = {
+    "101": {"name": "Dell Laptop", "category": "Laptop", "status": "AVAILABLE", "holder": None},
+    "102": {"name": "Raspberry Pi Kit", "category": "Electronics", "status": "AVAILABLE", "holder": None},
+    "103": {"name": "Arduino Uno", "category": "Electronics", "status": "AVAILABLE", "holder": None},
+    "104": {"name": "USB Microphone", "category": "Audio", "status": "AVAILABLE", "holder": None},
+    "105": {"name": "DSLR Camera", "category": "Camera", "status": "AVAILABLE", "holder": None}
+}
 
-logger = logging.getLogger("CampusGearServer")
+LOANS_DB = {}
+LOAN_COUNTER = 1000
 
+def setup_logging():
+    logging.basicConfig(
+        level=logging.INFO,
+        format='%(asctime)s %(levelname)s  %(message)s',
+        handlers=[
+            logging.FileHandler("server.log", mode='a'),
+            logging.StreamHandler(sys.stdout)
+        ]
+    )
 
-def success_response(request_id, data=None):
-    return {
-        "version": PROTOCOL_VERSION,
-        "type": "response",
-        "request_id": request_id,
-        "ok": True,
-        "data": data or {}
-    }
+def is_valid_username(username: str) -> bool:
+    """Validates username criteria (3-20 chars: letters, numbers, underscores, hyphens)."""
+    if not username or len(username) < 3 or len(username) > 20:
+        return False
+    return bool(re.match(r'^[a-zA-Z0-9_-]+$', username))
 
+class CampusGearServer:
+    def __init__(self, host: str, port: int):
+        self.host = host
+        self.port = port
+        self.server_sock = None
 
-def error_response(request_id, code, message):
-    return {
-        "version": PROTOCOL_VERSION,
-        "type": "response",
-        "request_id": request_id,
-        "ok": False,
-        "error": {
-            "code": code,
-            "message": message
-        }
-    }
+    def start(self):
+        setup_logging()
+        self.server_sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        self.server_sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        self.server_sock.bind((self.host, self.port))
+        self.server_sock.listen(1)
+        logging.info(f"Server listening on {self.host}:{self.port}")
 
-
-def send_response(client_socket, response):
-    client_socket.sendall(encode_message(response))
-
-
-def protocol_error_message(error_code):
-    messages = {
-        "MALFORMED_JSON": "The request contains malformed JSON.",
-        "EMPTY_MESSAGE": "The request message is empty.",
-        "MESSAGE_TOO_LARGE": "The request exceeds the maximum message size.",
-        "INVALID_MESSAGE": "The request is not a valid protocol message."
-    }
-    return messages.get(error_code, "Invalid protocol message.")
-
-
-def handle_client(client_socket, client_address, equipment_manager):
-    buffer = b""
-    session_active = True
-    session_username = None
-    client_id = f"{client_address[0]}:{client_address[1]}"
-
-    logger.info("Client connected from %s", client_id)
-    print(f"Client connected from {client_id}")
-
-    while session_active:
         try:
-            data = client_socket.recv(4096)
+            while True:
+                client_sock, addr = self.server_sock.accept()
+                logging.info(f"Client connected from {addr[0]}:{addr[1]}")
+                self.handle_client(client_sock, addr)
+        except KeyboardInterrupt:
+            logging.info("Server shutdown requested by user.")
+        finally:
+            if self.server_sock:
+                self.server_sock.close()
+            logging.info("Server shutdown complete.")
 
-            if not data:
-                logger.warning(
-                    "Client disconnected unexpectedly client=%s user=%s",
-                    client_id,
-                    session_username or "unknown"
-                )
-                print(f"Client disconnected unexpectedly: {client_id}")
-                break
+    def handle_client(self, client_sock: socket.socket, addr: Tuple[str, int]):
+        framer = NDJSONFramer()
+        session_state = {
+            "session_id": "s-8841",
+            "authenticated": False,
+            "user_id": None,
+            "role": None
+        }
 
-            buffer += data
+        # Step 1: Send HELLO Handshake immediately
+        hello_msg = {
+            "type": "HELLO",
+            "session_id": session_state["session_id"],
+            "protocol_version": "1.0"
+        }
+        client_sock.sendall(serialize_message(hello_msg))
 
+        while True:
             try:
-                frames, buffer = extract_frames(buffer)
-            except ValueError as error:
-                code = str(error)
-                logger.warning("Protocol error client=%s error=%s", client_id, code)
-                send_response(
-                    client_socket,
-                    error_response(None, code, protocol_error_message(code))
-                )
-                buffer = b""
-                continue
-
-            for frame in frames:
-                request_id = None
-
-                try:
-                    message = decode_frame(frame)
-                except ValueError as error:
-                    code = str(error)
-                    logger.warning("Protocol error client=%s error=%s", client_id, code)
-                    send_response(
-                        client_socket,
-                        error_response(None, code, protocol_error_message(code))
-                    )
-                    continue
-
-                request_id = message.get("request_id")
-
-                valid, error_code, error_message = validate_request(message)
-
-                if not valid:
-                    logger.warning(
-                        "Validation failed client=%s request_id=%s error=%s",
-                        client_id,
-                        request_id,
-                        error_code
-                    )
-                    send_response(
-                        client_socket,
-                        error_response(request_id, error_code, error_message)
-                    )
-                    continue
-
-                command = message["command"]
-                request_id = message["request_id"]
-                request_data = message["data"]
-
-                logger.info(
-                    "Request client=%s user=%s request_id=%s command=%s",
-                    client_id,
-                    session_username or "none",
-                    request_id,
-                    command
-                )
-
-                if command == "HELLO":
-                    username = request_data["username"].strip()
-
-                    if session_username is not None:
-                        send_response(
-                            client_socket,
-                            error_response(
-                                request_id,
-                                "INVALID_FIELD",
-                                "HELLO has already been completed for this session."
-                            )
-                        )
-                        continue
-
-                    session_username = username
-
-                    send_response(
-                        client_socket,
-                        success_response(
-                            request_id,
-                            {
-                                "client_id": client_id,
-                                "username": session_username,
-                                "message": "Welcome to CampusGear Checkout System."
-                            }
-                        )
-                    )
-
-                    logger.info(
-                        "HELLO success client=%s user=%s",
-                        client_id,
-                        session_username
-                    )
-                    continue
-
-                if session_username is None:
-                    logger.warning(
-                        "SESSION_REQUIRED client=%s request_id=%s command=%s",
-                        client_id,
-                        request_id,
-                        command
-                    )
-                    send_response(
-                        client_socket,
-                        error_response(
-                            request_id,
-                            "SESSION_REQUIRED",
-                            "HELLO must be completed before using this command."
-                        )
-                    )
-                    continue
-
-                if command == "LIST":
-                    items = equipment_manager.list_available()
-                    send_response(
-                        client_socket,
-                        success_response(request_id, {"items": items})
-                    )
-                    logger.info(
-                        "LIST success user=%s items=%s",
-                        session_username,
-                        len(items)
-                    )
-
-                elif command == "CHECKOUT":
-                    equipment_id = request_data["equipment_id"]
-                    success, error_code, message_text, result_data = (
-                        equipment_manager.checkout(equipment_id, session_username)
-                    )
-
-                    if success:
-                        result_data["message"] = message_text
-                        response = success_response(request_id, result_data)
-                        logger.info(
-                            "CHECKOUT success user=%s equipment_id=%s",
-                            session_username,
-                            equipment_id
-                        )
-                    else:
-                        response = error_response(
-                            request_id,
-                            error_code,
-                            message_text
-                        )
-                        logger.warning(
-                            "CHECKOUT failed user=%s equipment_id=%s error=%s",
-                            session_username,
-                            equipment_id,
-                            error_code
-                        )
-
-                    send_response(client_socket, response)
-
-                elif command == "RETURN":
-                    equipment_id = request_data["equipment_id"]
-                    success, error_code, message_text, result_data = (
-                        equipment_manager.return_item(equipment_id, session_username)
-                    )
-
-                    if success:
-                        result_data["message"] = message_text
-                        response = success_response(request_id, result_data)
-                        logger.info(
-                            "RETURN success user=%s equipment_id=%s",
-                            session_username,
-                            equipment_id
-                        )
-                    else:
-                        response = error_response(
-                            request_id,
-                            error_code,
-                            message_text
-                        )
-                        logger.warning(
-                            "RETURN failed user=%s equipment_id=%s error=%s",
-                            session_username,
-                            equipment_id,
-                            error_code
-                        )
-
-                    send_response(client_socket, response)
-
-                elif command == "MY_ITEMS":
-                    items = equipment_manager.get_user_items(session_username)
-                    send_response(
-                        client_socket,
-                        success_response(request_id, {"items": items})
-                    )
-                    logger.info(
-                        "MY_ITEMS success user=%s items=%s",
-                        session_username,
-                        len(items)
-                    )
-
-                elif command == "QUIT":
-                    send_response(
-                        client_socket,
-                        success_response(
-                            request_id,
-                            {"message": "Session closed gracefully."}
-                        )
-                    )
-                    logger.info(
-                        "Client disconnected gracefully client=%s user=%s",
-                        client_id,
-                        session_username
-                    )
-                    print(f"Client ended session: {session_username}")
-                    session_active = False
+                data = client_sock.recv(4096)
+                if not data:
+                    logging.info(f"Client {addr[0]}:{addr[1]} disconnected cleanly.")
                     break
 
-        except ConnectionResetError:
-            logger.warning(
-                "Connection reset client=%s user=%s",
-                client_id,
-                session_username or "unknown"
-            )
-            break
+                framer.append_bytes(data)
+                messages = framer.extract_messages()
 
-        except OSError as error:
-            logger.error("Socket error client=%s error=%s", client_id, error)
-            break
+                for msg in messages:
+                    response_bytes = self.process_request(msg, session_state, addr)
+                    if response_bytes:
+                        client_sock.sendall(response_bytes)
 
-    client_socket.close()
+            except ProtocolError as pe:
+                logging.warning(f"Protocol error from {addr[0]}:{addr[1]}: {pe.code} - {pe.message}")
+                err_res = build_error_response(None, None, pe.code, pe.message)
+                client_sock.sendall(serialize_message(err_res))
+            except ConnectionResetError:
+                logging.warning(f"Client {addr[0]}:{addr[1]} disconnected abruptly.")
+                break
+            except Exception as e:
+                logging.error(f"Unexpected error handling client: {e}")
+                err_res = build_error_response(None, None, "BAD_REQUEST", f"Internal error: {str(e)}")
+                client_sock.sendall(serialize_message(err_res))
+                break
 
+        client_sock.close()
 
-def start_server(port):
-    equipment_manager = EquipmentManager()
+    def process_request(self, msg: Dict[str, Any], session: Dict[str, Any], addr: Tuple[str, int]) -> bytes:
+        global LOAN_COUNTER
+        cmd_type = msg.get("type")
+        req_id = msg.get("request_id")
 
-    server_socket = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-    server_socket.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        if not cmd_type:
+            return serialize_message(build_error_response(req_id, None, "MISSING_FIELD", "Missing required 'type' field."))
 
-    try:
-        server_socket.bind(("0.0.0.0", port))
-        server_socket.listen(1)
+        if cmd_type != "HELLO" and not req_id and cmd_type != "LOGOUT":
+            return serialize_message(build_error_response(None, cmd_type, "MISSING_FIELD", "Missing required 'request_id' field."))
 
-        logger.info("Server listening on 0.0.0.0:%s", port)
+        if not session["authenticated"] and cmd_type not in ["LOGIN", "LOGOUT"]:
+            return serialize_message(build_error_response(req_id, cmd_type, "NOT_LOGGED_IN", "Please log in first."))
 
-        print("=" * 48)
-        print("        CampusGear Checkout Server")
-        print("=" * 48)
-        print(f"Server listening on port {port}")
-        print("Waiting for a client...")
+        if cmd_type == "LOGIN":
+            user_id = msg.get("user_id", "").strip()
+            password = msg.get("password", "").strip()
 
-        client_socket, client_address = server_socket.accept()
+            if not is_valid_username(user_id):
+                return serialize_message(build_error_response(req_id, "LOGIN", "INVALID_FIELD", "Username must be 3-20 alphanumeric characters."))
 
-        handle_client(
-            client_socket,
-            client_address,
-            equipment_manager
-        )
+            # Staff validation check
+            if user_id in STAFF_ACCOUNTS:
+                if password != STAFF_ACCOUNTS[user_id]:
+                    return serialize_message(build_error_response(req_id, "LOGIN", "INVALID_CREDENTIALS", "Incorrect staff password."))
+                session["role"] = "STAFF"
+            else:
+                session["role"] = "STUDENT"
 
-    except OSError as error:
-        logger.error("Server error: %s", error)
-        print(f"Server error: {error}")
+            session["authenticated"] = True
+            session["user_id"] = user_id
 
-    finally:
-        server_socket.close()
-        logger.info("Server shutdown complete")
-        print("Server stopped.")
+            logging.info(f"User '{user_id}' logged in successfully as {session['role']}.")
+            return serialize_message(build_ok_response(req_id, "LOGIN", {"role": session["role"], "user_id": user_id}))
 
+        elif cmd_type == "LIST_ITEMS":
+            # Returns all items with their current status
+            all_items = [
+                {"item_id": item_id, **info}
+                for item_id, info in INVENTORY_DB.items()
+            ]
+            logging.info(f"{session['user_id']} viewed equipment catalog (Count: {len(all_items)}).")
+            return serialize_message(build_ok_response(req_id, "LIST_ITEMS", {"items": all_items}))
 
-def main():
-    if len(sys.argv) != 2:
-        print("Usage: python server.py <port>")
-        sys.exit(1)
+        elif cmd_type == "CHECKOUT":
+            item_id = str(msg.get("item_id", "")).strip()
+            req_days = msg.get("requested_days", 7)
 
-    try:
-        port = int(sys.argv[1])
-    except ValueError:
-        print("Error: Port must be an integer.")
-        sys.exit(1)
+            if not item_id:
+                return serialize_message(build_error_response(req_id, "CHECKOUT", "MISSING_FIELD", "CHECKOUT requires an item_id."))
 
-    if port < 1024 or port > 65535:
-        print("Error: Port must be between 1024 and 65535.")
-        sys.exit(1)
+            if item_id not in INVENTORY_DB:
+                return serialize_message(build_error_response(req_id, "CHECKOUT", "ITEM_NOT_FOUND", f"Item ID {item_id} does not exist."))
 
-    start_server(port)
+            item = INVENTORY_DB[item_id]
+            if item["status"] != "AVAILABLE":
+                return serialize_message(build_error_response(req_id, "CHECKOUT", "ITEM_NOT_AVAILABLE", f"Item {item_id} is currently {item['status']}."))
 
+            LOAN_COUNTER += 1
+            loan_id = f"L-{LOAN_COUNTER}"
+            due_date = "2026-10-24"
+            
+            item["status"] = "CHECKED_OUT"
+            item["holder"] = session["user_id"]
+            
+            LOANS_DB[loan_id] = {
+                "loan_id": loan_id,
+                "item_id": item_id,
+                "user_id": session["user_id"],
+                "due_date": due_date,
+                "returned_at": None
+            }
+
+            logging.info(f"{session['user_id']} checked out item {item_id} (Loan: {loan_id}).")
+            return serialize_message(build_ok_response(req_id, "CHECKOUT", {"loan_id": loan_id, "item_id": item_id, "due_date": due_date}))
+
+        elif cmd_type == "CHECKIN":
+            item_id = str(msg.get("item_id", "")).strip()
+            if not item_id:
+                return serialize_message(build_error_response(req_id, "CHECKIN", "MISSING_FIELD", "CHECKIN requires an item_id."))
+
+            if item_id not in INVENTORY_DB:
+                return serialize_message(build_error_response(req_id, "CHECKIN", "ITEM_NOT_FOUND", f"Item ID {item_id} does not exist."))
+
+            item = INVENTORY_DB[item_id]
+            if item["holder"] != session["user_id"]:
+                return serialize_message(build_error_response(req_id, "CHECKIN", "NOT_HOLDER", f"You do not currently hold item {item_id}."))
+
+            item["status"] = "AVAILABLE"
+            item["holder"] = None
+            
+            for loan in LOANS_DB.values():
+                if loan["item_id"] == item_id and loan["returned_at"] is None:
+                    loan["returned_at"] = "2026-10-17T22:00:00Z"
+
+            logging.info(f"{session['user_id']} returned item {item_id}.")
+            return serialize_message(build_ok_response(req_id, "CHECKIN", {"item_id": item_id, "status": "AVAILABLE"}))
+
+        elif cmd_type == "MY_LOANS":
+            user_loans = [
+                {
+                    "loan_id": l["loan_id"],
+                    "item_id": l["item_id"],
+                    "name": INVENTORY_DB.get(l["item_id"], {}).get("name", "Unknown Item"),
+                    "due_date": l["due_date"]
+                }
+                for l in LOANS_DB.values() if l["user_id"] == session["user_id"] and l["returned_at"] is None
+            ]
+            logging.info(f"{session['user_id']} checked active loans (Count: {len(user_loans)}).")
+            return serialize_message(build_ok_response(req_id, "MY_LOANS", {"loans": user_loans}))
+
+        elif cmd_type == "OVERDUE_REPORT":
+            if session["role"] != "STAFF":
+                return serialize_message(build_error_response(req_id, "OVERDUE_REPORT", "PERMISSION_DENIED", "STAFF role required."))
+
+            overdue_list = [
+                {"loan_id": l["loan_id"], "item_id": l["item_id"], "user_id": l["user_id"], "due_date": l["due_date"]}
+                for l in LOANS_DB.values() if l["returned_at"] is None
+            ]
+            logging.info(f"Staff '{session['user_id']}' generated overdue report.")
+            return serialize_message(build_ok_response(req_id, "OVERDUE_REPORT", {"overdue": overdue_list}))
+
+        elif cmd_type == "LOGOUT":
+            logging.info(f"User '{session['user_id']}' logged out.")
+            session["authenticated"] = False
+            return serialize_message(build_ok_response(req_id, "LOGOUT"))
+
+        else:
+            return serialize_message(build_error_response(req_id, cmd_type, "UNKNOWN_COMMAND", f"Command '{cmd_type}' unrecognized."))
 
 if __name__ == "__main__":
-    main()
+    host = sys.argv[1] if len(sys.argv) > 1 else "127.0.0.1"
+    port = int(sys.argv[2]) if len(sys.argv) > 2 else 5050
+    server = CampusGearServer(host, port)
+    server.start()

@@ -1,67 +1,111 @@
-# CampusGear Equipment Checkout System
-## CIS 427 – Socket Programming Project
+CampusGear — Phase 2
 
-**Team Members:** Abdulrazzaq Shewia, Mohammed Alam  
-**Instructor:** Jinhua Guo
+OVERVIEW
 
-CampusGear is a TCP client-server equipment checkout system implemented
-with Python standard-library modules.
+CampusGear is a TCP client-server equipment checkout application.
+It uses Python sockets and newline-delimited JSON (NDJSON).
 
-## Files
+Requirements
 
-- `server.py` – TCP server and request processing
-- `client.py` – menu-based command-line client
-- `protocol.py` – JSON encoding, newline framing, message buffering
-- `validation.py` – request validation
-- `equipment.py` – server-side equipment state and business logic
-- `protocol_test_client.py` – framing and recovery tests
-- `server.log` – generated server log
+Python 3.10 or newer
 
-## Run
+No external dependencies
 
-Terminal 1:
+FILES
 
-```bash
-python server.py 5050
-```
+protocol.py: NDJSON framing and JSON serialization
 
-Terminal 2:
+server.py: TCP server, authentication, inventory and loan operations
 
-```bash
-python client.py localhost 5050
-```
+client.py: interactive terminal client
 
-Then enter a username and use:
+test_harness.py: protocol and application test suite
 
-1. View available equipment
-2. Checkout equipment
-3. Return equipment
-4. View my equipment
-5. Exit
+server.bat: Windows batch launcher script for the server
 
-## Protocol
+client.bat: Windows batch launcher script for the client
 
-Messages use UTF-8 JSON with newline (`\n`) framing.
+server.log: server activity log, generated at runtime
 
-Example:
+Updated_Protocol_Spec.md: updated CGP v1.0 protocol specification
 
-```json
-{
-  "version": "1.0",
-  "type": "request",
-  "request_id": "r1",
-  "command": "LIST",
-  "data": {}
-}
-```
+Design_Change_Summary.md: architectural and design change summary
 
-Supported commands:
+Test_Report.md: Phase 2 test execution report
 
-- HELLO
-- LIST
-- CHECKOUT
-- RETURN
-- MY_ITEMS
-- QUIT
 
-The server owns the equipment state. Phase 2 supports one active client.
+START THE SERVER
+
+Double-click server.bat or open a terminal in this directory:
+
+py server.py 127.0.0.1 5050
+
+
+START THE CLIENT
+
+Double-click client.bat or open a second terminal in the same directory:
+
+python client.py 127.0.0.1 5050
+
+
+Demonstration accounts
+
+Student:
+
+User ID: Any valid username (e.g., malek, jsmith)
+
+Password: Not required for student accounts
+
+Staff:
+
+User ID: mworker
+
+Password: staffpassword
+
+These credentials are for the classroom prototype only.
+
+Run tests
+
+python test_harness.py
+
+
+Supported operations:
+
+View available equipment
+
+Checkout equipment
+
+Return equipment
+
+View my loans
+
+View overdue loans (staff only)
+
+Log out gracefully
+
+Protocol:
+
+Each message is a UTF-8 JSON object followed by a newline (\n).
+The maximum encoded message size is 8192 bytes.
+Direct responses use in_reply_to and request_id to identify the request
+they answer. Collection responses use compact JSON formatting.
+
+Limitations:
+
+One active client is processed at a time in Phase 2.
+
+Inventory and loan data are held in memory and are lost on restart.
+
+The demonstration authentication registry is embedded in source.
+
+The prototype does not encrypt network traffic.
+
+Troubleshooting:
+
+Connection refused: start the server first.
+
+Address already in use: choose a different port.
+
+Invalid credentials: use mworker / staffpassword for staff access.
+
+Protocol error: verify that client and server use the same protocol version and matching protocol.py implementation.
